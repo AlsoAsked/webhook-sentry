@@ -221,14 +221,27 @@ func (p *ProxyHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var errorMessage string
 		if err != nil {
 			responseCode, errorCode, errorMessage = mapError(requestID, err)
-		} else if resp.ContentLength > 0 && uint32(resp.ContentLength) > p.maxContentLength {
+		} else if resp.ContentLength > int64(p.maxContentLength) {
 			responseCode = http.StatusBadGateway
 			errorCode = ResponseTooLarge
 			errorMessage = "Response exceeds max content length"
 		} else {
-			responseCode = resp.StatusCode
-			writeResponseHeaders(w, resp)
-			p.writeResponseBody(requestID, w, resp, cancel)
+			// the body is read before anything is written, so a response over the limit fails whatever its
+			// framing: once the status is sent, a chunked response could only be cut off and look delivered
+			body, readErr := p.readResponseBody(requestID, resp, cancel)
+			if errors.Is(readErr, errResponseTooLarge) {
+				responseCode = http.StatusBadGateway
+				errorCode = ResponseTooLarge
+				errorMessage = "Response exceeds max content length"
+			} else if readErr != nil {
+				responseCode, errorCode, errorMessage = mapBodyError(readErr)
+			} else {
+				responseCode = resp.StatusCode
+				writeResponseHeaders(w, resp, len(body))
+				if _, writeErr := w.Write(body); writeErr != nil {
+					logError(requestID, "Error writing to inbound socket", writeErr)
+				}
+			}
 		}
 
 		if errorCode != 0 {
@@ -243,50 +256,68 @@ func (p *ProxyHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func writeResponseHeaders(w http.ResponseWriter, resp *http.Response) {
+// writeResponseHeaders copies the target's headers, framing the body the proxy has read in full with its length.
+func writeResponseHeaders(w http.ResponseWriter, resp *http.Response, bodyLength int) {
 	for k, values := range resp.Header {
+		if k == "Content-Length" || k == "Transfer-Encoding" {
+			continue
+		}
 		w.Header().Set(k, values[0])
 		for _, v := range values[1:] {
 			w.Header().Add(k, v)
 		}
 	}
-	if resp.TransferEncoding != nil {
-		for _, t := range resp.TransferEncoding {
-			w.Header().Add("Transfer-Encoding", t)
-		}
-	}
+	w.Header().Set("Content-Length", strconv.Itoa(bodyLength))
 	w.WriteHeader(resp.StatusCode)
 }
 
-func (p *ProxyHTTPHandler) writeResponseBody(requestID string, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc) {
+var errResponseTooLarge = errors.New("response body exceeded maximum allowed length")
+var errIdleReadTimeout = errors.New("socket idle read time out reached")
+
+// mapBodyError maps an error reading the target's body, after its headers arrived, to the proxy's error response.
+func mapBodyError(err error) (int, uint16, string) {
+	if errors.Is(err, errIdleReadTimeout) {
+		return http.StatusGatewayTimeout, RequestTimedOut, "Timed out reading the response body"
+	}
+	return http.StatusBadGateway, TCPConnectionError, "Error reading the response body"
+}
+
+// readResponseBody reads the target's body, up to one byte past the maximum length so a longer body is detected.
+func (p *ProxyHTTPHandler) readResponseBody(requestID string, resp *http.Response, cancel context.CancelFunc) ([]byte, error) {
 	// XXX: pick optimal buffer size
 	buf := make([]byte, 512)
+	timedOut := false
+	var timerMu sync.Mutex
 	timer := time.AfterFunc(p.idleReadTimeout, func() {
+		timerMu.Lock()
+		timedOut = true
+		timerMu.Unlock()
 		cancel()
 	})
-	var bytesReadSoFar uint32 = 0
+	defer timer.Stop()
+	limit := int64(p.maxContentLength)
+	var body []byte
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
-			bytesReadSoFar += uint32(n)
-			if bytesReadSoFar > p.maxContentLength {
+			if int64(len(body))+int64(n) > limit {
 				logWarn(requestID, "Response body exceeded maximum allowed length", nil)
-				break
+				return nil, errResponseTooLarge
 			}
-			_, writeErr := w.Write(buf[:n])
-			if writeErr != nil {
-				logError(requestID, "Error writing to inbound socket", writeErr)
-				break
-			}
+			body = append(body, buf[:n]...)
 		}
 		if err == io.EOF {
-			break
-		} else if err == context.Canceled {
-			logWarn(requestID, "Socket idle read time out reached", nil)
-			break
+			return body, nil
 		} else if err != nil {
+			timerMu.Lock()
+			idle := timedOut
+			timerMu.Unlock()
+			if idle || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				logWarn(requestID, "Socket idle read time out reached", nil)
+				return nil, errIdleReadTimeout
+			}
 			logWarn(requestID, "Error occured reading response from target", err)
-			break
+			return nil, err
 		}
 		timer.Reset(p.idleReadTimeout)
 	}

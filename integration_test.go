@@ -408,12 +408,16 @@ func TestOutboundConnectionLifetime(t *testing.T) {
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
-			t.Errorf("Error in GET request to target server via proxy: %s\n", err)
+			t.Fatalf("Error in GET request to target server via proxy: %s\n", err)
 		}
-		buf := make([]byte, resp.ContentLength, resp.ContentLength)
-		_, err = resp.Body.Read(buf)
-		if err != io.ErrUnexpectedEOF {
-			t.Errorf("Expected a 'UnexpectedEOF' error, instead got: %s\n", err)
+		defer resp.Body.Close()
+		// the proxy reads the body before it answers, so a target that stops sending it gets a timeout,
+		// not the target's status with a cut-off body
+		if resp.StatusCode != http.StatusGatewayTimeout {
+			t.Errorf("Expected status code 504, got %d\n", resp.StatusCode)
+		}
+		if resp.Header.Get(proxy.ReasonCodeHeader) != strconv.Itoa(int(proxy.RequestTimedOut)) {
+			t.Errorf("Expected reason code %d, got %q\n", proxy.RequestTimedOut, resp.Header.Get(proxy.ReasonCodeHeader))
 		}
 		duration := time.Since(start)
 		if !(duration.Seconds() >= 1.9 && duration.Seconds() <= 2.2) {
@@ -568,6 +572,20 @@ func TestContentLengthLimit(t *testing.T) {
 			t.Errorf("Expected status code 502, got %d\n", resp.StatusCode)
 		}
 	})
+	// 4 GiB + 8 wrapped to 8 when compared as a uint32, which passed the limit
+	t.Run("Content-Length over 4 GiB", func(t *testing.T) {
+		resp, err := client.Get("http://localhost:12099/4g")
+		if err != nil {
+			t.Fatalf("Error in GET request to target server via proxy: %s\n", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 502 {
+			t.Fatalf("Expected status code 502, got %d\n", resp.StatusCode)
+		}
+		if resp.Header.Get(proxy.ReasonCodeHeader) != "1008" {
+			t.Fatalf("Expected reason code 1008, got %q\n", resp.Header.Get(proxy.ReasonCodeHeader))
+		}
+	})
 
 	fixture.tearDown(t)
 }
@@ -604,20 +622,19 @@ func TestChunkedResponseContentLengthLimit(t *testing.T) {
 		}
 	})
 
-	// NOTE: this isn't a great test because if the proxy cuts off the response at a chunk
-	// boundary, the client can parse it correctly, otherwise the parsing fails. In this particular
-	// instance, it looks like the response is being cut off at a chunk boundary.
+	// a chunked response has no Content-Length to refuse it by, and the proxy used to cut it off at the
+	// limit after sending the target's status, so an oversized 2xx looked delivered
 	t.Run("Over max content length", func(t *testing.T) {
 		resp, err := client.Get("http://localhost:12099/oversize")
 		if err != nil {
-			t.Errorf("Error in GET request to target server via proxy: %s\n", err)
+			t.Fatalf("Error in GET request to target server via proxy: %s\n", err)
 		}
-		responseData, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("Got error %s\n", err)
+		defer resp.Body.Close()
+		if resp.StatusCode != 502 {
+			t.Fatalf("Expected status code 502, got %d\n", resp.StatusCode)
 		}
-		if len(responseData) != maxContentLength {
-			t.Fatalf("Expected response length %d, got %d", maxContentLength, len(responseData))
+		if resp.Header.Get(proxy.ReasonCodeHeader) != "1008" {
+			t.Fatalf("Expected reason code 1008, got %q\n", resp.Header.Get(proxy.ReasonCodeHeader))
 		}
 	})
 	fixture.tearDown(t)
@@ -933,6 +950,10 @@ func startLargeContentLengthServer(t *testing.T) *http.Server {
 	})
 	serveMux.HandleFunc("/oversize", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, content+"a")
+	})
+	serveMux.HandleFunc("/4g", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4294967304")
+		fmt.Fprint(w, baseStr)
 	})
 
 	server := &http.Server{
